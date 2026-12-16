@@ -74,6 +74,22 @@ pub struct PipelineConfig {
     pub background_refresh_rule: Option<Rule>,
 }
 
+#[derive(Debug, Clone, Deserialize, Hash)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardPolicy {
+    #[serde(default)]
+    pub bypass_cache: bool,
+    pub response_ttl: Option<u32>,
+    pub fallback: Option<DelayedFallback>,
+}
+
+#[derive(Debug, Clone, Deserialize, Hash)]
+#[serde(deny_unknown_fields)]
+pub struct DelayedFallback {
+    pub upstream: String,
+    pub delay_ms: u64,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct GlobalSettings {
     /// 最小TTL秒数，缺省0。 / Minimum TTL in seconds, defaults to 0
@@ -85,6 +101,10 @@ pub struct GlobalSettings {
     /// Additional explicit IPv6 UDP endpoint alongside an IPv4 bind_udp.
     #[serde(default)]
     pub bind_udp_v6: Option<std::net::SocketAddrV6>,
+    /// Terminal forward policies keyed by pipeline ID and rule name.
+    #[serde(default)]
+    pub forward_policies:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, ForwardPolicy>>,
     /// TCP监听地址，缺省0.0.0.0:5353。 / TCP listen address, defaults to 0.0.0.0:5353
     #[serde(default = "default_bind_tcp")]
     pub bind_tcp: String,
@@ -258,6 +278,7 @@ impl Default for GlobalSettings {
             min_ttl: default_min_ttl(),
             bind_udp: default_bind_udp(),
             bind_udp_v6: None,
+            forward_policies: Default::default(),
             bind_tcp: default_bind_tcp(),
             bind_doh: None,
             doh_tls_cert: None,
@@ -935,6 +956,35 @@ pub fn parse_config(raw: &str) -> Result<PipelineConfig> {
     // 预分割 upstream 字符串以提高性能 / Pre-split upstream strings for better performance
     // 预分割默认 upstream 以支持并发查询 / Pre-split default upstream for concurrent queries
     cfg.settings.pre_split_default_upstream();
+    for (id, policies) in &cfg.settings.forward_policies {
+        for (name, policy) in policies {
+            let mut rules = cfg
+                .pipelines
+                .iter()
+                .filter(|p| &p.id == id)
+                .flat_map(|p| &p.rules)
+                .filter(|r| &r.name == name);
+            let rule = rules.next().context("unknown forward policy target")?;
+            anyhow::ensure!(
+                rules.next().is_none()
+                    && matches!(rule.actions.as_slice(), [Action::Forward { .. }])
+                    && rule.response_matchers.is_empty()
+                    && rule.response_actions_on_match.is_empty()
+                    && rule.response_actions_on_miss.is_empty(),
+                "expected a unique terminal forward rule: {id}/{name}"
+            );
+            anyhow::ensure!(
+                policy.response_ttl.is_none() || policy.bypass_cache,
+                "response_ttl requires bypass_cache: {id}/{name}"
+            );
+            if let Some(f) = &policy.fallback {
+                anyhow::ensure!(
+                    f.upstream.split(',').all(|u| !u.trim().is_empty()),
+                    "empty fallback upstream: {id}/{name}"
+                );
+            }
+        }
+    }
 
     for pipeline in &mut cfg.pipelines {
         for rule in &mut pipeline.rules {
