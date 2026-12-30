@@ -1,3 +1,4 @@
+use std::hash::{BuildHasher, RandomState};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,24 +12,81 @@ use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
-use kixdns::config::load_config_with_source;
+use kixdns::config::{Transport, load_config_with_source};
 use kixdns::engine::{Engine, FastPathResponse, PreParsedData, engine_helpers};
 use kixdns::matcher::RuntimePipelineConfig;
 use kixdns::observe::{
-    ClientTransport, EngineObserver, RequestContext, RequestOutcome, TracingObserver,
+    ClientTransport, DecisionDetail, DecisionMade, EngineObserver, RequestContext, RequestOutcome,
+    TracingObserver, UpstreamAttempt, UpstreamOutcome, UpstreamResult,
 };
 use kixdns::proto_utils::{is_standard_query_header, truncate_udp_response};
 use kixdns::watcher;
 
 const SLOW_QUERY_TARGET: &str = "kixdns::slow";
 
-struct SlowQueryObserver;
+#[derive(Default)]
+struct SlowQueryObserver {
+    rules: RandomState,
+    requests: dashmap::DashMap<u64, ForwardStats>,
+}
+
+#[derive(Default)]
+struct ForwardStats {
+    rule_id: Option<u64>,
+    joined: bool,
+    transports: Vec<Transport>,
+    attempts: usize,
+    results: usize,
+    errors: usize,
+    rejected: usize,
+    aborted: usize,
+}
 
 impl EngineObserver for SlowQueryObserver {
+    fn decision_made(&self, ctx: &RequestContext<'_>, event: &DecisionMade<'_>) {
+        if ctx.background_refresh || !matches!(event.detail, DecisionDetail::Forward { .. }) {
+            return;
+        }
+        // Correlate the last forward rule only within this process, without logging names.
+        self.requests.entry(ctx.request_id).or_default().rule_id = event
+            .rule
+            .map(|rule| self.rules.hash_one((event.pipeline, rule)));
+    }
+
+    fn inflight_joined(&self, ctx: &RequestContext<'_>) {
+        if let Some(mut stats) = self.requests.get_mut(&ctx.request_id) {
+            stats.joined = true;
+        }
+    }
+
+    fn upstream_attempt(&self, ctx: &RequestContext<'_>, event: &UpstreamAttempt<'_>) {
+        if let Some(mut stats) = self.requests.get_mut(&ctx.request_id) {
+            stats.attempts += 1;
+            if !stats.transports.contains(&event.transport) {
+                stats.transports.push(event.transport);
+            }
+        }
+    }
+
+    fn upstream_result(&self, ctx: &RequestContext<'_>, event: &UpstreamResult<'_>) {
+        if let Some(mut stats) = self.requests.get_mut(&ctx.request_id) {
+            stats.results += 1;
+            match event.outcome {
+                UpstreamOutcome::Error => stats.errors += 1,
+                UpstreamOutcome::Rejected => stats.rejected += 1,
+                UpstreamOutcome::Aborted => stats.aborted += 1,
+                _ => {}
+            }
+        }
+    }
+
     fn request_finished(&self, ctx: &RequestContext<'_>, outcome: &RequestOutcome<'_>) {
+        // Always release state, including fast completions and cancelled requests.
+        let stats = self.requests.remove(&ctx.request_id);
         if ctx.background_refresh || outcome.latency <= Duration::from_secs(1) {
             return;
         }
+        let stats = stats.map(|(_, stats)| stats).unwrap_or_default();
         // Log only bounded metadata. Both the context and error chain may contain names.
         warn!(
             target: SLOW_QUERY_TARGET,
@@ -37,6 +95,14 @@ impl EngineObserver for SlowQueryObserver {
             qtype = ?ctx.qtype,
             status = ?outcome.status,
             header_rcode = outcome.response.and_then(|r| r.get(3)).map(|b| b & 0x0f),
+            rule_id = stats.rule_id,
+            joined = stats.joined,
+            upstream_transports = ?stats.transports,
+            attempts = stats.attempts,
+            errors = stats.errors,
+            rejected = stats.rejected,
+            aborted = stats.aborted,
+            unreported = stats.attempts.saturating_sub(stats.results),
             "slow DNS query"
         );
     }
@@ -192,7 +258,7 @@ async fn run_dns_server(
     if debug {
         builder = builder.observer(Arc::new(TracingObserver));
     } else if tracing::enabled!(target: SLOW_QUERY_TARGET, tracing::Level::WARN) {
-        builder = builder.observer(Arc::new(SlowQueryObserver));
+        builder = builder.observer(Arc::new(SlowQueryObserver::default()));
     }
     let engine = builder.build().context("initialize DNS engine")?;
 
