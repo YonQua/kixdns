@@ -14,9 +14,33 @@ use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberI
 use kixdns::config::load_config_with_source;
 use kixdns::engine::{Engine, FastPathResponse, PreParsedData, engine_helpers};
 use kixdns::matcher::RuntimePipelineConfig;
-use kixdns::observe::{ClientTransport, TracingObserver};
+use kixdns::observe::{
+    ClientTransport, EngineObserver, RequestContext, RequestOutcome, TracingObserver,
+};
 use kixdns::proto_utils::{is_standard_query_header, truncate_udp_response};
 use kixdns::watcher;
+
+const SLOW_QUERY_TARGET: &str = "kixdns::slow";
+
+struct SlowQueryObserver;
+
+impl EngineObserver for SlowQueryObserver {
+    fn request_finished(&self, ctx: &RequestContext<'_>, outcome: &RequestOutcome<'_>) {
+        if ctx.background_refresh || outcome.latency <= Duration::from_secs(1) {
+            return;
+        }
+        // Log only bounded metadata. Both the context and error chain may contain names.
+        warn!(
+            target: SLOW_QUERY_TARGET,
+            elapsed_ms = outcome.latency.as_millis() as u64,
+            transport = ctx.transport.map(tracing::field::debug),
+            qtype = ?ctx.qtype,
+            status = ?outcome.status,
+            header_rcode = outcome.response.and_then(|r| r.get(3)).map(|b| b & 0x0f),
+            "slow DNS query"
+        );
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(author, version, about = "KixDNS async DNS with hot-reload pipelines", long_about = None)]
@@ -167,6 +191,8 @@ async fn run_dns_server(
         .config_source(&config, config_source);
     if debug {
         builder = builder.observer(Arc::new(TracingObserver));
+    } else if tracing::enabled!(target: SLOW_QUERY_TARGET, tracing::Level::WARN) {
+        builder = builder.observer(Arc::new(SlowQueryObserver));
     }
     let engine = builder.build().context("initialize DNS engine")?;
 
