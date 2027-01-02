@@ -161,16 +161,31 @@ async fn forward_tcp_udp_dual(
     let addr_udp = addr.to_string();
     let addr_tcp = addr.to_string();
 
+    let epoch = engine.link.current();
     let udp_task = tokio::spawn(async move {
-        // Disable TCP fallback here to avoid duplicate TCP sends when dual-send is enabled.
-        forward_udp_smart(&engine_udp, &packet_udp, &addr_udp, timeout_dur, false).await
+        engine_udp
+            .link
+            .clone()
+            .guard(epoch, async move {
+                // Disable TCP fallback here to avoid duplicate TCP sends when dual-send is enabled.
+                forward_udp_smart(&engine_udp, &packet_udp, &addr_udp, timeout_dur, false).await
+            })
+            .await
+            .unwrap_or_else(|| Err(anyhow::anyhow!("link changed")))
     });
 
     let tcp_task = tokio::spawn(async move {
         engine_tcp
-            .tcp_mux
-            .send(&packet_tcp, &addr_tcp, timeout_dur)
+            .link
+            .clone()
+            .guard(epoch, async move {
+                engine_tcp
+                    .tcp_mux
+                    .send(&packet_tcp, &addr_tcp, timeout_dur)
+                    .await
+            })
             .await
+            .unwrap_or_else(|| Err(anyhow::anyhow!("link changed")))
     });
 
     let start = std::time::Instant::now();
@@ -431,74 +446,82 @@ pub async fn forward_upstream(
         let packet = packet_owned.clone();
         let addr_owned = addr.to_string();
 
-        tasks.spawn(async move {
-            let start = std::time::Instant::now();
-            let (proto, res, via) = match transport_for_task {
-                Transport::Udp => {
-                    match forward_udp_smart_via(
-                        &engine,
-                        &packet,
-                        &addr_owned,
-                        timeout_dur,
-                        !has_tcp_task,
-                    )
-                    .await
-                    {
-                        Ok((bytes, via)) => (via_label(via), Ok(bytes), via),
-                        Err(err) => ("udp", Err(err), Transport::Udp),
-                    }
-                }
-                Transport::Tcp => {
-                    let r = engine.tcp_mux.send(&packet, &addr_owned, timeout_dur).await;
-                    ("tcp", r, Transport::Tcp)
-                }
-                Transport::TcpUdp => {
-                    // Dual-send: spawn both TCP and UDP concurrently, use first response
-                    // 双发：同时发送 TCP 和 UDP，使用第一个响应
-                    match forward_tcp_udp_dual(&engine, &packet, &addr_owned, timeout_dur).await {
-                        Ok((bytes, proto)) => (proto, Ok(bytes), label_transport(proto)),
-                        Err(e) => ("udp", Err(e), Transport::TcpUdp),
-                    }
-                }
-                Transport::Doh => {
-                    let r = engine
-                        .doh_client
-                        .send(&packet, &addr_owned, timeout_dur)
-                        .await;
-                    ("doh", r, Transport::Doh)
-                }
-                Transport::Dot => {
-                    let r = engine.dot_mux.send(&packet, &addr_owned, timeout_dur).await;
-                    ("dot", r, Transport::Dot)
-                }
-                Transport::Doq => {
-                    let r = engine
-                        .doq_client
-                        .send(&packet, &addr_owned, timeout_dur)
-                        .await;
-                    ("doq", r, Transport::Doq)
-                }
-            };
+        tasks.spawn(
+            engine
+                .link
+                .clone()
+                .guard(engine.link.current(), async move {
+                    let start = std::time::Instant::now();
+                    let (proto, res, via) = match transport_for_task {
+                        Transport::Udp => {
+                            match forward_udp_smart_via(
+                                &engine,
+                                &packet,
+                                &addr_owned,
+                                timeout_dur,
+                                !has_tcp_task,
+                            )
+                            .await
+                            {
+                                Ok((bytes, via)) => (via_label(via), Ok(bytes), via),
+                                Err(err) => ("udp", Err(err), Transport::Udp),
+                            }
+                        }
+                        Transport::Tcp => {
+                            let r = engine.tcp_mux.send(&packet, &addr_owned, timeout_dur).await;
+                            ("tcp", r, Transport::Tcp)
+                        }
+                        Transport::TcpUdp => {
+                            // Dual-send: spawn both TCP and UDP concurrently, use first response
+                            // 双发：同时发送 TCP 和 UDP，使用第一个响应
+                            match forward_tcp_udp_dual(&engine, &packet, &addr_owned, timeout_dur)
+                                .await
+                            {
+                                Ok((bytes, proto)) => (proto, Ok(bytes), label_transport(proto)),
+                                Err(e) => ("udp", Err(e), Transport::TcpUdp),
+                            }
+                        }
+                        Transport::Doh => {
+                            let r = engine
+                                .doh_client
+                                .send(&packet, &addr_owned, timeout_dur)
+                                .await;
+                            ("doh", r, Transport::Doh)
+                        }
+                        Transport::Dot => {
+                            let r = engine.dot_mux.send(&packet, &addr_owned, timeout_dur).await;
+                            ("dot", r, Transport::Dot)
+                        }
+                        Transport::Doq => {
+                            let r = engine
+                                .doq_client
+                                .send(&packet, &addr_owned, timeout_dur)
+                                .await;
+                            ("doq", r, Transport::Doq)
+                        }
+                    };
 
-            // Note: for TcpUdp, timing includes both tasks' spawn/abort overhead
-            // 注意：对于 TcpUdp，计时包含两个任务的 spawn/abort 开销
-            let upstream_with_proto = format!("{}:{}", proto, addr_owned);
-            let dur = start.elapsed();
-            (
-                upstream_with_proto,
-                addr_owned,
-                transport_for_task,
-                via,
-                res,
-                dur,
-            )
-        });
+                    // Note: for TcpUdp, timing includes both tasks' spawn/abort overhead
+                    // 注意：对于 TcpUdp，计时包含两个任务的 spawn/abort 开销
+                    let upstream_with_proto = format!("{}:{}", proto, addr_owned);
+                    let dur = start.elapsed();
+                    (
+                        upstream_with_proto,
+                        addr_owned,
+                        transport_for_task,
+                        via,
+                        res,
+                        dur,
+                    )
+                }),
+        );
     }
 
     // 等待第一个成功响应 / Wait for first successful response
     while let Some(result) = tasks.join_next().await {
         match result {
-            Ok((up_proto, addr, transport_for_task, via, res, dur)) => {
+            Ok(None) => continue,
+            Ok(Some((up_proto, addr, transport_for_task, via, res, dur))) => {
                 if let Some(pending) = pending.as_mut()
                     && let Some(idx) = pending
                         .iter()

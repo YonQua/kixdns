@@ -82,7 +82,8 @@ pub fn spawn_background_refresh(
     let qname_owned = qname.to_string();
     let pipeline_id_owned = pipeline_id.to_string();
 
-    tokio::spawn(async move {
+    let epoch = engine.link.current();
+    tokio::spawn(super::link::REFRESH_EPOCH.scope(epoch, async move {
         // Move guard into the async task so it clears when task completes
         // 将 guard 移动到异步任务中，这样任务完成时会清除标记
         let _guard = _guard;
@@ -147,5 +148,5 @@ pub fn spawn_background_refresh(
         }
         // _guard dropped here, automatically clearing the refresh mark
         // _guard 在此处 drop，自动清除刷新标记
-    });
+    }));
 }

@@ -61,21 +61,32 @@ pub(crate) fn run_files_watcher(
     paths: &[PathBuf],
     mut on_change: impl FnMut(),
 ) -> notify::Result<()> {
-    // (parent directory, watched filename) per target path
-    let targets: Vec<(PathBuf, std::ffi::OsString)> = paths
+    fn snapshot(path: &Path) -> Option<(std::time::SystemTime, u64, u64)> {
+        let meta = path.metadata().ok()?;
+        #[cfg(unix)]
+        let id = std::os::unix::fs::MetadataExt::ino(&meta);
+        #[cfg(not(unix))]
+        let id = 0;
+        Some((meta.modified().ok()?, meta.len(), id))
+    }
+
+    let mut targets = paths
         .iter()
-        .map(|p| {
-            (
-                p.parent().unwrap_or_else(|| Path::new(".")).to_path_buf(),
-                p.file_name().map(|s| s.to_os_string()).unwrap_or_default(),
-            )
+        .map(|path| {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let parent = parent.canonicalize().map_err(notify::Error::io)?;
+            let target = parent.join(path.file_name().unwrap_or_default());
+            Ok((parent, target, snapshot(path)))
         })
-        .collect();
+        .collect::<notify::Result<Vec<_>>>()?;
 
     let (tx, rx) = std::sync::mpsc::channel();
     let mut watcher: RecommendedWatcher = Watcher::new(tx, Config::default())?;
     let mut watched_parents: HashSet<PathBuf> = HashSet::new();
-    for (parent, _) in &targets {
+    for (parent, _, _) in &targets {
         // cert and key often live in the same directory; watch it once
         if watched_parents.insert(parent.clone()) {
             watcher.watch(parent, RecursiveMode::NonRecursive)?;
@@ -92,11 +103,15 @@ pub(crate) fn run_files_watcher(
                     continue;
                 }
 
-                let is_target_file = event
-                    .paths
-                    .iter()
-                    .any(|p| targets.iter().any(|(_, name)| p.file_name() == Some(name)));
-                if is_target_file {
+                let mut changed = false;
+                for (_, target, previous) in &mut targets {
+                    if event.paths.contains(target) {
+                        let current = snapshot(target);
+                        changed |= current != *previous || current.is_none();
+                        *previous = current;
+                    }
+                }
+                if changed {
                     on_change();
                 }
             }
