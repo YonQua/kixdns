@@ -20,3 +20,10 @@ jobs:
           git_status=$(gh api repos/YonQua/kixdns/compare/routeros...main --jq .ahead_by)
           echo "Upstream commits awaiting review: $git_status" >> "$GITHUB_STEP_SUMMARY"
           echo "https://github.com/YonQua/kixdns/compare/routeros...main" >> "$GITHUB_STEP_SUMMARY"
+          gh api repos/YonQua/kixdns/compare/routeros...main --jq '
+            .commits[-30:][] |
+            (.commit.message | split("\n")[0]) as $title |
+            (if ($title | test("security|CVE-|RUSTSEC"; "i")) then "security"
+             elif ($title | test("deps|bump|dependency"; "i")) then "dependencies"
+             else "review" end) as $kind |
+            "- " + $kind + " [" + .sha[:10] + "](" + .html_url + ")"' >> "$GITHUB_STEP_SUMMARY"

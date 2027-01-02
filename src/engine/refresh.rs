@@ -82,7 +82,7 @@ pub fn spawn_background_refresh(
     let qname_owned = qname.to_string();
     let pipeline_id_owned = pipeline_id.to_string();
 
-    let epoch = super::link::current();
+    let epoch = engine.link.current();
     tokio::spawn(super::link::REFRESH_EPOCH.scope(epoch, async move {
         // Move guard into the async task so it clears when task completes
         // 将 guard 移动到异步任务中，这样任务完成时会清除标记

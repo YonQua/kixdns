@@ -1,18 +1,36 @@
 name: Container
 on:
   push:
+    branches: [routeros, 'feat/**', 'fix/**', 'perf/**']
+  pull_request:
     branches: [routeros]
   workflow_dispatch:
 permissions:
   contents: read
-  packages: write
 concurrency:
-  group: kixdns-edge
+  group: kixdns-${{ github.ref }}
   cancel-in-progress: false
 env:
   IMAGE: ghcr.io/yonqua/kixdns
 jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - run: cargo fmt --all -- --check
+      - run: cargo test --locked --lib --bins --tests -- --test-threads=1
+      - if: github.ref != 'refs/heads/routeros'
+        run: |
+          docker build -t kixdns:check .
+          docker run --rm --network none kixdns:check --version
   build:
+    needs: validate
+    permissions:
+      contents: read
+      packages: write
     if: github.repository == 'YonQua/kixdns' && github.ref == 'refs/heads/routeros'
     strategy:
       fail-fast: false
@@ -36,6 +54,9 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - run: docker push "$IMAGE:sha-$GITHUB_SHA-${{ matrix.arch }}"
   publish:
+    permissions:
+      contents: read
+      packages: write
     needs: build
     runs-on: ubuntu-24.04
     steps:

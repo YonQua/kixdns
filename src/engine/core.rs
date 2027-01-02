@@ -27,6 +27,7 @@ use super::types::{EngineInner, InflightMap, build_cache_namespaces};
 
 #[derive(Clone)]
 pub struct Engine {
+    pub(crate) link: super::link::Link,
     pub(crate) state: Arc<ArcSwap<EngineInner>>,
     pub(crate) cache: DnsCache,
     pub(crate) udp_client: Arc<UdpClient>,
@@ -132,7 +133,6 @@ impl EngineBuilder {
     /// data, and report the initial configuration (generation `1`) to the
     /// observer.
     pub fn build(self) -> anyhow::Result<Engine> {
-        super::link::current();
         let engine = Engine::build(self.cfg, self.listener_label, self.observer)?;
         let source = self.config_source.as_ref();
         engine.report_config_loaded(
@@ -449,9 +449,13 @@ impl Engine {
 
         // Warm up TCP connection pools (create 1 connection per upstream)
         // 预热 TCP 连接池（每个 upstream 创建 1 个连接）
-        tcp_mux.warm_up_pools(&tcp_upstreams);
+        let link = super::link::Link::new();
+        if !link.enabled() {
+            tcp_mux.warm_up_pools(&tcp_upstreams);
+        }
 
         Ok(Self {
+            link,
             state,
             cache,
             udp_client: Arc::new(UdpClient::new(udp_pool_size).context("initialize UDP client")?),
