@@ -161,16 +161,25 @@ async fn forward_tcp_udp_dual(
     let addr_udp = addr.to_string();
     let addr_tcp = addr.to_string();
 
+    let epoch = super::link::current();
     let udp_task = tokio::spawn(async move {
-        // Disable TCP fallback here to avoid duplicate TCP sends when dual-send is enabled.
-        forward_udp_smart(&engine_udp, &packet_udp, &addr_udp, timeout_dur, false).await
+        super::link::guard(epoch, async move {
+            // Disable TCP fallback here to avoid duplicate TCP sends when dual-send is enabled.
+            forward_udp_smart(&engine_udp, &packet_udp, &addr_udp, timeout_dur, false).await
+        })
+        .await
+        .unwrap_or_else(|| Err(anyhow::anyhow!("link changed")))
     });
 
     let tcp_task = tokio::spawn(async move {
-        engine_tcp
-            .tcp_mux
-            .send(&packet_tcp, &addr_tcp, timeout_dur)
-            .await
+        super::link::guard(epoch, async move {
+            engine_tcp
+                .tcp_mux
+                .send(&packet_tcp, &addr_tcp, timeout_dur)
+                .await
+        })
+        .await
+        .unwrap_or_else(|| Err(anyhow::anyhow!("link changed")))
     });
 
     let start = std::time::Instant::now();
@@ -431,7 +440,7 @@ pub async fn forward_upstream(
         let packet = packet_owned.clone();
         let addr_owned = addr.to_string();
 
-        tasks.spawn(async move {
+        tasks.spawn(super::link::guard(super::link::current(), async move {
             let start = std::time::Instant::now();
             let (proto, res, via) = match transport_for_task {
                 Transport::Udp => {
@@ -492,13 +501,14 @@ pub async fn forward_upstream(
                 res,
                 dur,
             )
-        });
+        }));
     }
 
     // 等待第一个成功响应 / Wait for first successful response
     while let Some(result) = tasks.join_next().await {
         match result {
-            Ok((up_proto, addr, transport_for_task, via, res, dur)) => {
+            Ok(None) => continue,
+            Ok(Some((up_proto, addr, transport_for_task, via, res, dur))) => {
                 if let Some(pending) = pending.as_mut()
                     && let Some(idx) = pending
                         .iter()

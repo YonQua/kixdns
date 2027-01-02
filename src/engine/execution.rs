@@ -839,6 +839,9 @@ impl Engine {
         explicit_cache_hash: Option<u64>,
         state_override: Option<Arc<EngineInner>>,
     ) -> anyhow::Result<Bytes> {
+        let epoch = super::link::REFRESH_EPOCH
+            .try_with(|n| *n)
+            .unwrap_or_else(|_| super::link::current());
         // Track requests and inflight concurrency for diagnostics. / 跟踪请求和进行中的并发以进行诊断
         let request_id = self.request_id_counter.fetch_add(1, Ordering::Relaxed);
         self.incr_total_requests();
@@ -1132,7 +1135,25 @@ impl Engine {
 
                     // Poll cache for fresh data from background refresh
                     // 轮询缓存等待后台刷新带来的新鲜数据
-                    while wait_start.elapsed() < client_timeout {
+                    let can_refresh = !super::link::offline()
+                        || pipeline_opt.is_some_and(|p| {
+                            let ctx = RuleEvaluationContext::new(
+                                peer.ip(),
+                                qname_ref,
+                                qtype,
+                                qclass,
+                                edns_present,
+                                None,
+                                false,
+                            );
+                            matches!(self.apply_rules(&state, p, &ctx),
+                            Decision::Forward { rule_name, upstream, .. }
+                                if super::link::domestic(&rule_name, &upstream))
+                        });
+                    while can_refresh
+                        && wait_start.elapsed() < client_timeout
+                        && epoch == super::link::current()
+                    {
                         tokio::time::sleep(poll_interval).await;
                         // Check if background refresh put fresh data in cache
                         let Some(fresh_hit) = self.cache.get(&dedupe_hash) else {
@@ -1405,7 +1426,23 @@ impl Engine {
                         continue_on_miss: _,
                         allow_reuse,
                     } => {
-                        let res = phases::handle_forward_decision_logged(
+                        let fail = || {
+                            engine_helpers::build_servfail_response_fast(
+                                tx_id,
+                                qname,
+                                u16::from(qtype),
+                                u16::from(qclass),
+                                packet[2] & 1 != 0,
+                            )
+                        };
+                        if super::link::offline()
+                            && (!super::link::domestic(&rule_name, &upstream)
+                                || !response_actions_on_match.is_empty()
+                                || !response_actions_on_miss.is_empty())
+                        {
+                            return fail();
+                        }
+                        let work = phases::handle_forward_decision_logged(
                             self,
                             phases::ForwardDecisionContext {
                                 state: &state,
@@ -1436,8 +1473,10 @@ impl Engine {
                                 observed: observed_ctx,
                             },
                             &mut response_log.info,
-                        )
-                        .await;
+                        );
+                        let Some(res) = super::link::guard(epoch, work).await else {
+                            return fail();
+                        };
 
                         match res {
                             Ok(phases::ForwardResult::Success(bytes)) => return Ok(bytes),

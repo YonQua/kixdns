@@ -132,6 +132,7 @@ impl EngineBuilder {
     /// data, and report the initial configuration (generation `1`) to the
     /// observer.
     pub fn build(self) -> anyhow::Result<Engine> {
+        super::link::current();
         let engine = Engine::build(self.cfg, self.listener_label, self.observer)?;
         let source = self.config_source.as_ref();
         engine.report_config_loaded(

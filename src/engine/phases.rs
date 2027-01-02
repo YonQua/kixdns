@@ -619,7 +619,10 @@ pub(crate) async fn handle_forward_decision_logged(
             pre_split_upstreams,
             observed,
         );
-        let (mut bytes, server) = if let Some(f) = policy.and_then(|p| p.fallback.as_ref()) {
+        let (mut bytes, server) = if let Some(f) = policy
+            .filter(|_| !super::link::offline())
+            .and_then(|p| p.fallback.as_ref())
+        {
             let backup = crate::engine::upstream::forward_upstream(
                 engine,
                 packet,
